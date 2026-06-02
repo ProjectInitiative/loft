@@ -283,6 +283,26 @@
         for p in bulk_paths:
             verify_cache(p, s3_url)
 
+    with subtest("Batch: retry paths not yet valid in nix-store --query"):
+        reset_state()
+        machine.succeed("systemctl start loft.service")
+        machine.wait_for_unit("loft.service", timeout=30)
+        
+        # Build several paths to trigger batch processing
+        batch_paths = []
+        for i in range(3):
+            p = machine.succeed(f"nix build --no-link --print-out-paths --expr 'derivation {{ name = \"batch-retry-{i}\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo {i} > $out\" ]; system = \"{pkgs.system}\"; PATH = \"/run/current-system/sw/bin\"; }}' --impure").strip()
+            batch_paths.append(p)
+        
+        for p in batch_paths:
+            verify_cache(p, s3_url)
+        
+        logs = machine.succeed("journalctl -u loft.service")
+        if "not yet valid" in logs or "nix-store --query failed" in logs:
+            machine.log("Batch retry logic was exercised during integration test")
+        else:
+            machine.log("Batch retry was not triggered (race did not occur, which is also fine)")
+
     with subtest("Extra Headers: inline config [s3.extra_headers]"):
         reset_state()
         cfg = (

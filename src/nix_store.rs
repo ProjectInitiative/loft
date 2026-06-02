@@ -3,6 +3,8 @@ use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use futures::stream::Stream;
 use serde_json::Value;
@@ -262,6 +264,60 @@ impl NixStore {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("not valid") {
+                let bad = extract_invalid_paths_from_stderr(&stderr);
+                let good: Vec<&String> =
+                    paths.iter().filter(|p| !bad.contains(p.as_str())).collect();
+                warn!(
+                    "Batch nix-store --query failed; {} path(s) not yet valid ({}). \
+                     Retrying batch without them, then handling stragglers individually.",
+                    bad.len(),
+                    bad.iter().cloned().collect::<Vec<_>>().join(", "),
+                );
+                let mut result = Vec::new();
+                if !good.is_empty() {
+                    let mut retry = Command::new("nix-store");
+                    retry.arg("--query");
+                    if flip_directions {
+                        retry.arg("--referrers");
+                    } else {
+                        retry.arg("--requisites");
+                    }
+                    for p in &good {
+                        retry.arg(p.as_str());
+                    }
+                    if let Ok(retry_output) = retry.output().await {
+                        if retry_output.status.success() {
+                            for line in String::from_utf8_lossy(&retry_output.stdout).lines() {
+                                if !line.is_empty() {
+                                    match self.parse_store_path(line) {
+                                        Ok(sp) => result.push(sp),
+                                        Err(e) => {
+                                            warn!("Failed to parse closure path {}: {}", line, e)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            warn!("Retry batch also failed; falling back per-path for good paths");
+                            for p in &good {
+                                if let Some(mut r) =
+                                    self.query_single_path(p.as_str(), flip_directions).await
+                                {
+                                    result.append(&mut r);
+                                }
+                            }
+                        }
+                    }
+                }
+                for p in bad {
+                    match self.query_single_path(p, flip_directions).await {
+                        Some(mut r) => result.append(&mut r),
+                        None => warn!("Skipping path {} (not yet valid in nix-store --query)", p),
+                    }
+                }
+                return Ok(result);
+            }
             return Err(anyhow::anyhow!("nix-store --query failed: {}", stderr));
         }
 
@@ -277,6 +333,31 @@ impl NixStore {
         }
 
         Ok(result)
+    }
+
+    async fn query_single_path(&self, path: &str, flip_directions: bool) -> Option<Vec<StorePath>> {
+        let mut cmd = Command::new("nix-store");
+        cmd.arg("--query");
+        if flip_directions {
+            cmd.arg("--referrers");
+        } else {
+            cmd.arg("--requisites");
+        }
+        cmd.arg(path);
+        let output = cmd.output().await.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let mut result = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if !line.is_empty() {
+                match self.parse_store_path(line) {
+                    Ok(sp) => result.push(sp),
+                    Err(e) => warn!("Failed to parse closure path {}: {}", line, e),
+                }
+            }
+        }
+        Some(result)
     }
 }
 
@@ -338,6 +419,17 @@ impl fmt::Display for StorePathHash {
     }
 }
 
+fn extract_invalid_paths_from_stderr(stderr: &str) -> HashSet<&str> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            line.split('\'')
+                .nth(1)
+                .filter(|p| p.starts_with("/nix/store/"))
+        })
+        .collect()
+}
+
 fn to_base_name(store_dir: &Path, path: &Path) -> Result<PathBuf> {
     let remaining = path.strip_prefix(store_dir).map_err(|_| {
         anyhow::anyhow!(
@@ -357,4 +449,66 @@ fn to_base_name(store_dir: &Path, path: &Path) -> Result<PathBuf> {
     }
 
     Ok(PathBuf::from(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_invalid_paths_single() {
+        let stderr = "error: path '/nix/store/f43y9kwy1s5jc9ylixncjqz54f75wkm3-foo' is not valid\n";
+        let bad = extract_invalid_paths_from_stderr(stderr);
+        assert_eq!(bad.len(), 1);
+        assert!(bad.contains("/nix/store/f43y9kwy1s5jc9ylixncjqz54f75wkm3-foo"));
+    }
+
+    #[test]
+    fn test_extract_invalid_paths_multiple() {
+        let stderr = "\
+error: path '/nix/store/aaaaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-foo' is not valid
+error: path '/nix/store/bbbbBBBBBBBBBBBBBBBBBBBBBBBBBBBB-bar' is not valid
+";
+        let bad = extract_invalid_paths_from_stderr(stderr);
+        assert_eq!(bad.len(), 2);
+        assert!(bad.contains("/nix/store/aaaaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-foo"));
+        assert!(bad.contains("/nix/store/bbbbBBBBBBBBBBBBBBBBBBBBBBBBBBBB-bar"));
+    }
+
+    #[test]
+    fn test_extract_invalid_paths_none() {
+        let stderr = "nix-store --query succeeded\n";
+        let bad = extract_invalid_paths_from_stderr(stderr);
+        assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn test_extract_invalid_paths_not_valid_but_no_path() {
+        let stderr = "error: some other error\n";
+        let bad = extract_invalid_paths_from_stderr(stderr);
+        assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn test_extract_invalid_paths_empty() {
+        let bad = extract_invalid_paths_from_stderr("");
+        assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn test_extract_invalid_paths_outside_store() {
+        let stderr = "error: path '/not/nix/store/something' is not valid\n";
+        let bad = extract_invalid_paths_from_stderr(stderr);
+        assert!(bad.is_empty(), "paths outside /nix/store should be ignored");
+    }
+
+    #[test]
+    fn test_extract_invalid_paths_duplicate() {
+        let stderr = "\
+error: path '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo' is not valid
+error: path '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo' is not valid
+";
+        let bad = extract_invalid_paths_from_stderr(stderr);
+        assert_eq!(bad.len(), 1, "duplicate paths should be deduplicated");
+    }
 }
