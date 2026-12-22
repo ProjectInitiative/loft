@@ -128,7 +128,7 @@ impl S3Uploader {
 
                 match client.head_object().bucket(&bucket).key(&key).send().await {
                     Ok(_) => {
-                        info!("'{}' already exists in the cache. Skipping.", path_str);
+                        debug!("'{}' already exists in the cache. Skipping.", path_str);
                         Ok::<_, (String, String)>((path_str, true))
                     }
                     Err(e) => {
@@ -142,7 +142,7 @@ impl S3Uploader {
                             };
 
                         if is_not_found {
-                            info!("'{}' not found in cache. Will upload.", path_str);
+                            debug!("'{}' not found in cache. Will upload.", path_str);
                         } else {
                             warn!(
                             "Unexpected error during cache check for path '{}' with key '{}': {:?}",

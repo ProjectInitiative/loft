@@ -177,8 +177,14 @@ in
     systemd.services.loft = {
       description = "Loft S3 Binary Cache Uploader";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "tailscaled.service"
+      ];
+      wants = [
+        "network-online.target"
+        "tailscaled.service"
+      ];
 
       serviceConfig = {
         Type = "simple";
