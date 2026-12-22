@@ -178,31 +178,15 @@ impl CacheChecker {
                 }
             }
             (missing, found)
-        } else if paths_to_check_remote.len() > 100 {
-            info!(
-                "Checking {} paths against remote using bulk list...",
-                paths_to_check_remote.len()
-            );
-            let remote_hashes: HashSet<String> =
-                self.uploader.list_all_hashes().await?.into_iter().collect();
-
-            let mut missing = Vec::new();
-            let mut found = Vec::new();
-            for p in paths_to_check_remote {
-                let h = hashes_map.get(&p).unwrap();
-                if remote_hashes.contains(h) {
-                    debug!("'{}' already exists in the remote cache. Skipping.", p);
-                    found.push(p);
-                } else {
-                    debug!("'{}' not found in remote cache. Will upload.", p);
-                    missing.push(p);
-                }
-            }
-            (missing, found)
         } else {
-            // pass concurrency from config
+            // Per-key HEAD checks. The previous branch used a bulk listing
+            // whenever more than 100 paths needed checking; that lists every
+            // object in the bucket on each call, so it is O(bucket) per batch
+            // and dominates both runtime and bandwidth on large caches. HEADs
+            // are O(paths), so the cost scales with what we actually ask about.
+            let concurrency = self.config.loft.upload_threads.max(32);
             self.uploader
-                .check_paths_exist(&paths_to_check_remote, self.config.loft.upload_threads)
+                .check_paths_exist(&paths_to_check_remote, concurrency)
                 .await?
         };
 

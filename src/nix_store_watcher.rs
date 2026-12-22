@@ -408,6 +408,34 @@ pub async fn process_paths(
         filtered_closure_vec.len()
     );
 
+    // Record the paths the signature filter dropped so later batches do not
+    // rediscover them. Without this they stay unknown to the local cache
+    // forever, and every batch re-runs the remote check for them - which, once
+    // there are more than 100, used to mean listing the entire bucket. They are
+    // never uploaded by design; `--force-scan` and `--clear-cache` remain the
+    // escape hatches if `skip_signed_by_keys` ever changes.
+    let mut skipped_hashes: Vec<String> = Vec::new();
+    for path in &result.to_upload {
+        if filtered_closure_paths.contains_key(path) {
+            continue;
+        }
+        if let Ok(hash) = LocalCache::extract_hash_from_path(path) {
+            skipped_hashes.push(hash);
+        }
+    }
+    if !skipped_hashes.is_empty() {
+        match local_cache.add_many_path_hashes(&skipped_hashes) {
+            Ok(()) => info!(
+                "Recorded {} signature-skipped paths in local cache.",
+                skipped_hashes.len()
+            ),
+            Err(e) => warn!(
+                "Failed to record signature-skipped paths in local cache: {:?}",
+                e
+            ),
+        }
+    }
+
     result.to_upload = filtered_closure_vec;
 
     if dry_run {
