@@ -50,7 +50,7 @@
     ];
     PKG_CONFIG_PATH = "${pkgs.nix.dev}/lib/pkgconfig";
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-    cargoHash = "sha256-TG3RHFyyGpRa8/9J5KOzI/hd2GyiKb01p/NOpIv3VxI=";
+    cargoHash = "sha256-F8VJivVRyE/xzuc20LS7VudYkx4zEfE1VPl1jvgXow4=";
   };
 
   outputs.cache-test = import ./nix/cache-test.nix { inherit pkgs; };
